@@ -32,7 +32,14 @@ __all__ = [
 logging.getLogger("splink").setLevel(logging.ERROR)
 logging.getLogger("splink.internals").setLevel(logging.ERROR)
 
-blocking_rules: list[str] = ["l.station_id = r.station_id"]
+blocking_rules: list[str] = [
+    """
+    l.station_id = r.station_id
+    AND ABS(EPOCH(l.date) - EPOCH(r.date)) <= 86400
+    AND ABS(l.lat - r.lat) <= 2
+    AND ABS(l.lon - r.lon) <= 2
+    """
+]
 general_settings: dict[str, Any] = {
     "link_type": "dedupe_only",
     "probability_two_random_records_match": 0.01,
