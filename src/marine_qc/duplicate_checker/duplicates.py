@@ -1,15 +1,12 @@
 """Common Data Model (CDM) pandas duplicate check."""
 
 from __future__ import annotations
-import logging
-from collections.abc import Callable
+from itertools import chain
 from typing import Any
 
+import duckdb
 import numpy as np
 import pandas as pd
-import splink.comparison_library as cl
-from splink import DuckDBAPI, Linker
-from splink import comparison_level_library as cll
 
 from ..helpers.auxiliary import (
     SequenceAnyType,
@@ -29,41 +26,19 @@ __all__ = [
 ]
 
 
-logging.getLogger("splink").setLevel(logging.ERROR)
-logging.getLogger("splink.internals").setLevel(logging.ERROR)
-
-blocking_rules: list[str] = [
-    """
-    l.station_id = r.station_id
-    AND ABS(EPOCH(l.date) - EPOCH(r.date)) <= 86400
-    AND ABS(l.lat - r.lat) <= 2
-    AND ABS(l.lon - r.lon) <= 2
-    """
-]
-general_settings: dict[str, Any] = {
-    "link_type": "dedupe_only",
-    "probability_two_random_records_match": 0.01,
-    "retain_matching_columns": True,
-    "retain_intermediate_calculation_columns": True,
-    "blocking_rules_to_generate_predictions": blocking_rules,
-}
-exact_match: list[str] = ["station_id"]
-absolute_difference: dict[str, dict[str, Any]] = {
-    "lat": {"difference_threshold": 0.11},
-    "lon": {"difference_threshold": 0.11},
-    "vsi": {"difference_threshold": 0.09},
-    "dsi": {"difference_threshold": 0.9},
-    "date": {"threshold": 60, "input_is_string": False, "metric": "second"},
-}
-general_comparison: dict[str, Callable[..., Any]] = {
-    "col_name": cll.NullLevel,
-    "nan_name": cll.ElseLevel,
+general_cll: dict[str, dict[str, Any]] = {
+    "station_id": {"clevel": "ExactMatchLevel"},
+    "lat": {"clevel": "AbsoluteDifferenceLevel", "threshold": 0.11},
+    "lon": {"clevel": "AbsoluteDifferenceLevel", "threshold": 0.11},
+    "vsi": {"clevel": "AbsoluteDifferenceLevel", "threshold": 0.09},
+    "dsi": {"clevel": "AbsoluteDifferenceLevel", "threshold": 0.9},
+    "date": {"clevel": "AbsoluteTimeDifferenceLevel", "threshold": 60},
 }
 
 
 class DupDetect:  # pylint: disable=too-many-instance-attributes
     """
-    Class to detect, flag, and remove duplicate entries in a DataFrame using a comparison matrix from splink.
+    Class to detect, flag, and remove duplicate entries in a DataFrame using a comparison matrix from duckDB.
 
     Parameters
     ----------
@@ -71,8 +46,8 @@ class DupDetect:  # pylint: disable=too-many-instance-attributes
         Index pairs of potentially duplicated observations.
     groups : list of list of Any
         Groups of index pairs of potentially duplicated observations.
-    settings : dict
-        Settings dict used for duplicate detection.
+    settings : str
+        SQL statement used for duplicate detection.
     data : pandas.DataFrame
         Original dataset.
     """
@@ -81,7 +56,7 @@ class DupDetect:  # pylint: disable=too-many-instance-attributes
         self,
         pairs: list[tuple[Any, Any]],
         groups: list[list[Any]],
-        settings: dict[str, Any],
+        settings: str,
         data: pd.DataFrame,
     ) -> None:
         """
@@ -103,6 +78,8 @@ class DupDetect:  # pylint: disable=too-many-instance-attributes
         self.settings = settings
         self.data = data.copy()
         self.keep = 0
+
+        self.duplicates: pd.Series | None = None
 
     def get_duplicates(
         self,
@@ -136,39 +113,43 @@ class DupDetect:  # pylint: disable=too-many-instance-attributes
         elif keep == "last":
             keep = -1
 
+        if not overwrite and self.duplicates is not None:
+            if self.keep != keep:
+                raise ValueError("Previously calculated duplicates use a different keep setting. Set overwrite=True to recalculate.")
+            return self.duplicates
+
         self.keep = keep  # type: ignore[assignment]
 
-        if overwrite is True:
-            dups = {}
-            best_duplicates = []
-            worst_duplicates = []
+        duplicates = {}
+        best_duplicates = []
+        worst_duplicates = []
 
-            for group in self.groups:
-                group = list(group)
-                if self.keep == -1:
-                    group = list(reversed(group))
-                best = group[0]
-                worst = group[1:]
-                dups[best] = worst if len(worst) > 1 else worst[0]
-                for w in worst:
-                    dups[w] = best
-                    worst_duplicates.append(w)
+        for group in self.groups:
+            group = list(group)
 
-                best_duplicates.append(best)
+            if keep == -1:
+                group = list(reversed(group))
 
-            self._best_duplicates = best_duplicates  # pylint: disable=attribute-defined-outside-init
-            self._worst_duplicates = worst_duplicates  # pylint: disable=attribute-defined-outside-init
+            best = group[0]
+            worst = group[1:]
+            duplicates[best] = worst if len(worst) > 1 else worst[0]
 
-            duplicates = []
-            for idx in self.data.index:
-                if idx in dups:
-                    duplicates.append(dups[idx])
-                else:
-                    duplicates.append(np.nan)
+            for idx in worst:
+                duplicates[idx] = best
 
-            duplicates = pd.Series(duplicates, index=self.data.index, dtype=object, name="duplicates")
+            best_duplicates.append(best)
+            worst_duplicates.append(worst)
 
-            self.duplicates = duplicates  # pylint: disable=attribute-defined-outside-init
+        self._best_duplicates = best_duplicates  # pylint: disable=attribute-defined-outside-init
+        self._worst_duplicates = list(chain.from_iterable(worst_duplicates))  # pylint: disable=attribute-defined-outside-init
+
+        self.duplicates = pd.Series(
+            [duplicates.get(idx, np.nan) for idx in self.data.index],
+            index=self.data.index,
+            dtype=object,
+            name="duplicates",
+        )
+
         return self.duplicates
 
     def flag_duplicates(
@@ -196,8 +177,7 @@ class DupDetect:  # pylint: disable=too-many-instance-attributes
         ----------
         .. _duplicate_status: https://glamod.github.io/cdm-obs-documentation/tables/code_tables/duplicate_status/duplicate_status.html
         """
-        if not hasattr(self, "_best_duplicates") or not hasattr(self, "_worst_duplicates"):
-            self.get_duplicates(keep=keep)
+        self.get_duplicates(keep=keep, overwrite=False)
 
         flags = pd.Series(0, index=self.data.index, name="duplicate_flags")
         flags.loc[self._best_duplicates] = 1
@@ -225,8 +205,7 @@ class DupDetect:  # pylint: disable=too-many-instance-attributes
         tuple of pandas.Series
             A tuple of pandas Series containing all original input data with the duplicates removed.
         """
-        if not hasattr(self, "_best_duplicates") or not hasattr(self, "_worst_duplicates"):
-            self.get_duplicates(keep=keep)
+        self.get_duplicates(keep=keep, overwrite=False)
 
         return self.data.drop(index=self._worst_duplicates)
 
@@ -275,34 +254,20 @@ def reindex_nulls(df: pd.DataFrame, null_label: Any) -> pd.DataFrame:
         if pd.isna(x):
             return True
 
-        if x == null_label:
-            return True
+        return bool(x == null_label)
 
-        return False
-
-    def count_nulls(row: pd.Series) -> int:
-        """
-        Count the number of missing values in a pandas Series.
-
-        Parameters
-        ----------
-        row : pandas.Series
-            Input row or Series to evaluate.
-
-        Returns
-        -------
-        int
-            Number of missing values in the Series.
-        """
-        return sum(is_missing(x) for x in row)
-
-    null_counts = df.apply(count_nulls, axis=1)
-
-    if null_counts.empty:
+    if df.empty:
         return df
 
-    sorted_index = null_counts.sort_values(kind="stable").index
-    return df.loc[sorted_index]
+    values = df.to_numpy(dtype=object)
+
+    null_counts = np.zeros(len(df), dtype=np.int64)
+
+    for i, row in enumerate(values):
+        null_counts[i] = sum(is_missing(x) for x in row)
+
+    order = np.argsort(null_counts, kind="stable")
+    return df.iloc[order]
 
 
 def build_dataframe(
@@ -427,9 +392,9 @@ def make_comparison(
     ignore_entries: dict[str, Any],
     ignore_nan_both: list[str],
     ignore_nan_either: list[str],
-) -> cl.CustomComparison | None:
+) -> str | None:
     """
-    Build a ``cl.CustomComparison`` for *column*.
+    Build a SQL condition for comparing two records in the specified column.
 
     Parameters
     ----------
@@ -450,73 +415,65 @@ def make_comparison(
 
     Returns
     -------
-    cl.CustomComparison
-        A splink comparison library instance.
+    str or None
+        A SQL condition comparing the values of `column`.
     """
-    clevel = None
-    cll_args: dict[str, Any] = {"col_name": column}
 
-    clevel = (
-        getattr(cll, compare_level_libraries.get(column, ""), None)
-        or (cll.ExactMatchLevel if column in exact_match else None)
-        or (cll.AbsoluteDifferenceLevel if column in absolute_difference and "difference_threshold" in absolute_difference[column] else None)
-        or (cll.AbsoluteTimeDifferenceLevel if column in absolute_difference and "metric" in absolute_difference[column] else None)
-    )
+    def _get_offset() -> Any:  # numpydoc ignore=GL08
+        if column in offsets:
+            return offsets[column]
 
-    if clevel is None:
+        if column in general_cll:
+            return general_cll[column]["threshold"]
+
+        raise ValueError(f"No offset or absolute-difference configuration found for column '{column}'.")
+
+    if column in compare_level_libraries:
+        clevel = compare_level_libraries[column]
+    elif column in general_cll:
+        clevel = general_cll[column]["clevel"]
+    else:
         return None
 
-    if clevel in (cll.AbsoluteDifferenceLevel, cll.AbsoluteTimeDifferenceLevel):
-        cll_diff_args: dict[str, Any]
-        if column in offsets:
-            cll_diff_args = (
-                {"difference_threshold": offsets[column]}
-                if clevel is cll.AbsoluteDifferenceLevel
-                else {"threshold": offsets[column], "input_is_string": False, "metric": "second"}
-            )
-        elif column in absolute_difference:
-            cll_diff_args = absolute_difference[column]
-        else:
-            raise ValueError(
-                f"No offset or absolute-difference configuration found for column '{column}'. Provide an entry in `offsets` or `absolute_difference`."
-            )
-        cll_args = {**cll_args, **cll_diff_args}
-
-    sub_levels: list[Any] = [clevel(**cll_args)]
+    if clevel == "ExactMatchLevel":
+        comparison = [f"l.{column} = r.{column}"]
+    elif clevel == "AbsoluteDifferenceLevel":
+        offset = _get_offset()
+        comparison = [f"r.{column} BETWEEN l.{column} - {offset} AND l.{column} + {offset}"]
+    elif clevel == "AbsoluteTimeDifferenceLevel":
+        offset = _get_offset()
+        comparison = [f"r.{column} BETWEEN l.{column} - INTERVAL '{offset} seconds' AND l.{column} + INTERVAL '{offset} seconds'"]
+    else:
+        raise ValueError(
+            f"Unknown matching level: '{clevel}'. Use one of 'ExactMatchLevel', 'AbsoluteDifferenceLevel', 'AbsoluteTimeDifferenceLevel'."
+        )
 
     if column in ignore_entries:
         entries = ignore_entries[column]
-        if not isinstance(entries, list):
-            entries = [entries]
+        entries = entries if isinstance(entries, list) else [entries]
 
-        sub_levels.extend(cll.CustomLevel(f"{column}_l = '{e}' OR {column}_r = '{e}'") for e in entries)
+        values = ", ".join(f"'{entry}'" for entry in entries)
+        comparison.append(f"l.{column} IN ({values}) OR r.{column} IN ({values})")
 
     if column in ignore_nan_either:
-        sub_levels.append(cll.CustomLevel(f"{column}_l is NULL OR {column}_r is NULL"))
+        comparison.append(f"l.{column} IS NULL OR r.{column} IS NULL")
     if column in ignore_nan_both:
-        sub_levels.append(cll.CustomLevel(f"{column}_l is NULL AND {column}_r is NULL"))
+        comparison.append(f"l.{column} IS NULL AND r.{column} IS NULL")
 
-    main_level = sub_levels[0] if len(sub_levels) == 1 else cll.Or(*sub_levels)
+    if len(comparison) == 1:
+        return comparison[0]
 
-    comparison_levels = [
-        main_level,
-        general_comparison["col_name"](column),
-        general_comparison["nan_name"](),
-    ]
-
-    return cl.CustomComparison(output_column_name=column, comparison_levels=comparison_levels)
+    return f"({' OR '.join(f'({comp})' for comp in comparison)})"
 
 
-def group_matches(matches: pd.DataFrame, order_map: dict[Any, Any]) -> tuple[list[list[Any]], list[tuple[Any, Any]]]:
+def group_matches(pairs: list[tuple[Any, Any]], order_map: dict[Any, Any]) -> list[list[Any]]:
     """
     Re-order and group matched entity pairs according to a supplied ordering.
 
     Parameters
     ----------
-    matches : pandas.DataFrame
-        A pandas DataFrame that must contain the columns ``unique_id_l`` and ``unique_id_r``.
-        Each row represents a candidate match between a left-hand identifier
-        (``unique_id_l``) and a right-hand identifier (``unique_id_r``).
+    pairs : list of tuples
+        A list of duplicate pairs.
     order_map : dict[Any, Any]
         Mapping from an identifier to a sortable rank (e.g. integer).  The
         function uses this map to:
@@ -537,31 +494,55 @@ def group_matches(matches: pd.DataFrame, order_map: dict[Any, Any]) -> tuple[lis
     pairs: list[tuple[Any, Any]]
         Corresponding pairs to `groups`.
     """
-    matches = matches.copy()
-    swap = matches["unique_id_l"].map(order_map) > matches["unique_id_r"].map(order_map)
-    matches.loc[swap, ["unique_id_l", "unique_id_r"]] = matches.loc[swap, ["unique_id_r", "unique_id_l"]].to_numpy(copy=True)
 
-    matches["rank_l"] = matches["unique_id_l"].map(order_map)
-    matches = matches.sort_values("rank_l").drop(columns="rank_l").reset_index(drop=True)
-    matches["rank_r"] = matches["unique_id_r"].map(order_map)
-    matches = matches.groupby("unique_id_l", sort=False).apply(lambda g: g.sort_values("rank_r")).reset_index(drop=False)
+    def find(x: Any) -> Any:  # numpydoc ignore=GL08
+        if x not in parent:
+            parent[x] = x
+            rank[x] = 0
 
-    pairs = list(zip(matches["unique_id_l"], matches["unique_id_r"], strict=True))
-    groups: list[list[Any]] = []
+        root = x
+        while parent[root] != root:
+            root = parent[root]
+
+        while parent[x] != x:
+            next_x = parent[x]
+            parent[x] = root
+            x = next_x
+
+        return root
+
+    def union(a: Any, b: Any) -> None:  # numpydoc ignore=GL08
+        root_a = find(a)
+        root_b = find(b)
+
+        if root_a == root_b:
+            return
+
+        rank_a = rank[root_a]
+        rank_b = rank[root_b]
+
+        if rank_a < rank_b:
+            root_a, root_b = root_b, root_a
+        elif rank_a == rank_b:
+            rank[root_a] += 1
+
+        parent[root_b] = root_a
+
+    parent: dict[Any, Any] = {}
+    rank: dict[Any, int] = {}
+
     for a, b in pairs:
-        placed = False
-        for group in groups:
-            if a in group or b in group:
-                if a not in group:
-                    group.append(a)
-                if b not in group:
-                    group.append(b)
-                placed = True
-                break
+        union(a, b)
 
-        if not placed:
-            groups.append([a, b])
-    return groups, pairs
+    ordered = sorted(parent, key=order_map.__getitem__)
+
+    components: dict[Any, list[Any]] = {}
+
+    for uid in ordered:
+        root = find(uid)
+        components.setdefault(root, []).append(uid)
+
+    return list(components.values())
 
 
 def duplicate_check(
@@ -572,6 +553,7 @@ def duplicate_check(
     vsi: SequenceNumberType | None = None,
     dsi: SequenceNumberType | None = None,
     data: pd.DataFrame | None = None,
+    blocking_columns: str | list[str] | None = None,
     ignore_columns: str | list[str] | None = None,
     ignore_entries: dict[str, list[Any]] | None = None,
     ignore_nan_both: str | list[str] | bool = True,
@@ -624,6 +606,10 @@ def duplicate_check(
         A pandas DataFrame containing the relevant input data.
         If provided, all input data arguments (``station_id``, ``lat``, ``lon``, ``date``, ``vsi`` and ``dsi``)
         are ignored.
+    blocking_columns : str or list of str, optional
+        Columns used to generate candidate pairs during the blocking stage.
+        If an empty list is provided, all possible record pairs are generated as candidates before comparison.
+        Defaults to: ["station_id", "lat", "lon", "date"].
     ignore_columns : str or list, optional
         Column names to exclude entirely from duplicate detection.
         For rows containing ignored values, the corresponding comparison is treated as a match for that column.
@@ -825,7 +811,11 @@ def duplicate_check(
             raise ValueError("Parameters 'station_id', 'lat', 'lon', 'date', 'vsi' and 'dsi' must be provided if 'data' is None.")
         data = build_dataframe(station_id, lat, lon, date, vsi, dsi, kwargs)
 
-    data_orig = data.copy()
+    if not data.index.is_unique:
+        raise ValueError("DataFrame index must be unique for duplicate detection.")
+
+    data_orig = data.copy(deep=True)
+    data = data.copy(deep=True)
 
     if reindex_by_null is True:
         data = reindex_nulls(data, null_label=null_label)
@@ -834,9 +824,13 @@ def duplicate_check(
 
     columns = data.columns
 
+    if blocking_columns is None:
+        blocking_columns = ["station_id", "lat", "lon", "date"]
+    blocking_columns = blocking_columns if isinstance(blocking_columns, str) else blocking_columns
+
     ignore_entries = ignore_entries or {}
     ignore_columns = ignore_columns or []
-    ignore_columns = [ignore_columns] if isinstance(ignore_columns, str) else ignore_columns
+    ignore_columns = ignore_columns if isinstance(ignore_columns, str) else ignore_columns
 
     ignore_nan_both = prepare_nan_handling(ignore_nan_both, columns)
     ignore_nan_either = prepare_nan_handling(ignore_nan_either, columns)
@@ -844,19 +838,14 @@ def duplicate_check(
     offsets = offsets or {}
     compare_level_libraries = compare_level_libraries or {}
 
-    comparisons = []
+    blocking_rules = []
+    comparison_rules = []
+
     for column in columns:
         if column in ignore_columns:
-            if column == "station_id" and "blocking_rules_to_generate_predictions" in general_settings:
-                del general_settings["blocking_rules_to_generate_predictions"]
             continue
 
-        if column == "station_id" and column in ignore_entries:
-            if "blocking_rules_to_generate_predictions" in general_settings:
-                new_blocking_rule = f"l.station_id IN {tuple(ignore_entries[column])}OR r.station_id IN {tuple(ignore_entries[column])}"
-                general_settings["blocking_rules_to_generate_predictions"].append(new_blocking_rule)
-
-        comp = make_comparison(
+        comparison = make_comparison(
             column,
             compare_level_libraries,
             offsets,
@@ -865,28 +854,48 @@ def duplicate_check(
             ignore_nan_either,
         )
 
-        if comp is None:
+        if comparison is None:
             continue
 
-        comparisons.append(comp)
+        if column in blocking_columns:
+            blocking_rules.append(comparison)
+        else:
+            comparison_rules.append(comparison)
 
-    settings = {
-        **general_settings,
-        "comparisons": comparisons,
-    }
+    blocking_conditions = " AND ".join(blocking_rules) if blocking_rules else "TRUE"
 
-    dp_api = DuckDBAPI()
-    data_registered = dp_api.register(data)
-    linker = Linker(data_registered, settings)
-    predictions = linker.inference.predict()
-    results = predictions.as_pandas_dataframe()
+    blocking_query = f"""
+      CREATE TEMP TABLE candidate_pairs AS
+      SELECT
+        l.unique_id AS unique_id_l,
+        r.unique_id AS unique_id_r
+      FROM records l
+      JOIN records r
+        ON l.unique_id < r.unique_id
+        AND {blocking_conditions}
+    """  # noqa: S608
 
-    cond = (results.filter(regex=r"^gamma_") == 1).all(axis=1)
-    matches = results[cond]
+    comparison_conditions = " AND ".join(comparison_rules)
+
+    comparison_query = f"""
+      SELECT
+        c.unique_id_l,
+        c.unique_id_r
+      FROM candidate_pairs c
+      JOIN records l ON l.unique_id = c.unique_id_l
+      JOIN records r ON r.unique_id = c.unique_id_r
+      {"WHERE " + comparison_conditions if comparison_rules else ""}
+    """  # noqa: S608
+
+    with duckdb.connect() as con:
+        con.register("records", data)
+        con.execute(blocking_query)
+        pairs = con.execute(comparison_query).fetchall()
 
     order_map = {uid: i for i, uid in enumerate(data.index)}
+    groups = group_matches(pairs, order_map)
 
-    groups, pairs = group_matches(matches, order_map)
+    settings = f"{blocking_query}\n\n{comparison_query}"
 
     return DupDetect(pairs, groups, settings, data_orig)
 
