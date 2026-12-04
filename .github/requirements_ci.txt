@@ -20,9 +20,9 @@ bracex==3.2.4 \
     --hash=sha256:82e9e738b63fca213c33211d30b0b1ca330896a1091736e78da2c1bcda93ab30 \
     --hash=sha256:c1e67eb59f81445dee15b2c588b7c81352b697cfbd6c4931a2943ea6b71eb5ea
     # via wcmatch
-bump-my-version==1.8.1 \
-    --hash=sha256:6457f2a1b964df60ff7d532e61d41422f19dbf936c9752bdff25d79f63768069 \
-    --hash=sha256:b85397a51d5fa6bfa338fe7672de5c02268b455584be17cb455568b71c6eb0af
+bump-my-version==1.8.4 \
+    --hash=sha256:bacfff9df9304873485843f17d16ca9810ec16fe753489b4862fe46616caba91 \
+    --hash=sha256:c9f4a87e467eda354d1793fecbdc642872b1b68687b00b62054ce6be74751a68
     # via -r requirements_ci.in
 cachetools==7.0.4 \
     --hash=sha256:0c8bb1b9ec8194fa4d764accfde602dfe52f70d0f311e62792d4c3f8c051b1e9 \
