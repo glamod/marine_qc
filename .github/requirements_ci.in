@@ -7,5 +7,5 @@ pydantic==2.14.4
 pylint==4.1.5
 tomli==2.5.0
 tox-gh==1.9.4
-tox==4.67.17
+tox==4.67.19
 ty==0.0.115
