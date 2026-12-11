@@ -3,7 +3,6 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 import pytest
-import splink.comparison_library as cl
 
 from marine_qc import flag_duplicates, get_duplicates, remove_duplicates
 from marine_qc.duplicate_checker.duplicates import (
@@ -215,10 +214,7 @@ def test_make_comparison_exact_match():
         ignore_nan_either=[],
     )
 
-    assert isinstance(result, cl.CustomComparison)
-    assert result.__dict__["_output_column_name"] == "station_id"
-    assert "_comparison_levels" in result.__dict__
-    assert result.__dict__["_description"] is None
+    assert result == "l.station_id = r.station_id"
 
 
 def test_make_comparison_absolute_difference():
@@ -231,10 +227,7 @@ def test_make_comparison_absolute_difference():
         ignore_nan_either=[],
     )
 
-    assert isinstance(result, cl.CustomComparison)
-    assert result.__dict__["_output_column_name"] == "lat"
-    assert "_comparison_levels" in result.__dict__
-    assert result.__dict__["_description"] is None
+    assert result == "r.lat BETWEEN l.lat - 0.5 AND l.lat + 0.5"
 
 
 def test_make_comparison_absolute_time_difference():
@@ -247,10 +240,7 @@ def test_make_comparison_absolute_time_difference():
         ignore_nan_either=[],
     )
 
-    assert isinstance(result, cl.CustomComparison)
-    assert result.__dict__["_output_column_name"] == "date"
-    assert "_comparison_levels" in result.__dict__
-    assert result.__dict__["_description"] is None
+    assert result == "r.date BETWEEN l.date - INTERVAL '30 seconds' AND l.date + INTERVAL '30 seconds'"
 
 
 def test_make_comparison_ignore_single_entry():
@@ -263,10 +253,7 @@ def test_make_comparison_ignore_single_entry():
         ignore_nan_either=[],
     )
 
-    assert isinstance(result, cl.CustomComparison)
-    assert result.__dict__["_output_column_name"] == "station_id"
-    assert "_comparison_levels" in result.__dict__
-    assert result.__dict__["_description"] is None
+    assert result == "((l.station_id = r.station_id) OR (l.station_id IN ('UNKNOWN') OR r.station_id IN ('UNKNOWN')))"
 
 
 def test_make_comparison_ignore_multiple_entries():
@@ -279,10 +266,7 @@ def test_make_comparison_ignore_multiple_entries():
         ignore_nan_either=[],
     )
 
-    assert isinstance(result, cl.CustomComparison)
-    assert result.__dict__["_output_column_name"] == "station_id"
-    assert "_comparison_levels" in result.__dict__
-    assert result.__dict__["_description"] is None
+    assert result == ("((l.station_id = r.station_id) OR (l.station_id IN ('UNKNOWN', 'MISSING') OR r.station_id IN ('UNKNOWN', 'MISSING')))")
 
 
 def test_make_comparison_ignore_nan_either():
@@ -295,10 +279,7 @@ def test_make_comparison_ignore_nan_either():
         ignore_nan_either=["station_id"],
     )
 
-    assert isinstance(result, cl.CustomComparison)
-    assert result.__dict__["_output_column_name"] == "station_id"
-    assert "_comparison_levels" in result.__dict__
-    assert result.__dict__["_description"] is None
+    assert result == "((l.station_id = r.station_id) OR (l.station_id IS NULL OR r.station_id IS NULL))"
 
 
 def test_make_comparison_ignore_nan_both():
@@ -311,10 +292,7 @@ def test_make_comparison_ignore_nan_both():
         ignore_nan_either=[],
     )
 
-    assert isinstance(result, cl.CustomComparison)
-    assert result.__dict__["_output_column_name"] == "station_id"
-    assert "_comparison_levels" in result.__dict__
-    assert result.__dict__["_description"] is None
+    assert result == "((l.station_id = r.station_id) OR (l.station_id IS NULL AND r.station_id IS NULL))"
 
 
 def test_make_comparison_ignore_both_nan():
@@ -327,14 +305,14 @@ def test_make_comparison_ignore_both_nan():
         ignore_nan_either=["station_id"],
     )
 
-    assert isinstance(result, cl.CustomComparison)
-    assert result.__dict__["_output_column_name"] == "station_id"
-    assert "_comparison_levels" in result.__dict__
-    assert result.__dict__["_description"] is None
+    assert (
+        result
+        == "((l.station_id = r.station_id) OR (l.station_id IS NULL OR r.station_id IS NULL) OR (l.station_id IS NULL AND r.station_id IS NULL))"
+    )
 
 
 def test_make_comparison_raises():
-    with pytest.raises(ValueError, match="No offset or absolute-difference configuration found for column"):
+    with pytest.raises(ValueError, match="No offset or absolute-difference configuration found for column 'extra'."):
         make_comparison(
             column="extra",
             compare_level_libraries={"extra": "AbsoluteDifferenceLevel"},
@@ -344,92 +322,68 @@ def test_make_comparison_raises():
             ignore_nan_either=[],
         )
 
+    with pytest.raises(
+        ValueError,
+        match="Unknown matching level: 'UnsupportedLevel'. Use one of 'ExactMatchLevel', 'AbsoluteDifferenceLevel', 'AbsoluteTimeDifferenceLevel'.",
+    ):
+        make_comparison(
+            column="extra",
+            compare_level_libraries={"extra": "UnsupportedLevel"},
+            offsets={},
+            ignore_entries={},
+            ignore_nan_both=[],
+            ignore_nan_either=[],
+        )
+
 
 def test_group_matches_one_pair():
-    df = pd.DataFrame(
-        {
-            "unique_id_l": ["B", "A"],
-            "unique_id_r": ["A", "B"],
-        }
-    )
-
+    pairs = [("A", "B"), ("A", "B")]
     order_map = {"A": 0, "B": 1}
 
-    groups, pairs = group_matches(df.copy(), order_map)
+    groups = group_matches(pairs, order_map)
 
     assert groups == [["A", "B"]]
-    assert pairs == [("A", "B"), ("A", "B")]
 
 
 def test_group_matches_two_pairs():
-    df = pd.DataFrame(
-        {
-            "unique_id_l": ["A", "C"],
-            "unique_id_r": ["B", "D"],
-        }
-    )
-
+    pairs = [("A", "B"), ("C", "D")]
     order_map = {"A": 0, "B": 1, "C": 2, "D": 3}
 
-    groups, pairs = group_matches(df, order_map)
+    groups = group_matches(pairs, order_map)
 
     assert groups == [["A", "B"], ["C", "D"]]
-    assert pairs == [("A", "B"), ("C", "D")]
 
 
 def test_group_matches_chain_direct():
-    df = pd.DataFrame(
-        {
-            "unique_id_l": ["A", "B"],
-            "unique_id_r": ["B", "C"],
-        }
-    )
-
+    pairs = [("A", "B"), ("B", "C")]
     order_map = {"A": 0, "B": 1, "C": 2}
 
-    groups, pairs = group_matches(df, order_map)
+    groups = group_matches(pairs, order_map)
 
     assert groups == [["A", "B", "C"]]
-    assert pairs == [("A", "B"), ("B", "C")]
 
 
 def test_group_matches_chain_indirect():
-    df = pd.DataFrame(
-        {
-            "unique_id_l": ["A", "C"],
-            "unique_id_r": ["B", "B"],
-        }
-    )
-
+    pairs = [("A", "B"), ("B", "C")]
     order_map = {"A": 0, "B": 1, "C": 2}
 
-    groups, pairs = group_matches(df, order_map)
+    groups = group_matches(pairs, order_map)
 
     assert groups == [["A", "B", "C"]]
-    assert pairs == [("A", "B"), ("B", "C")]
 
 
 def test_group_matches_empty():
-    df = pd.DataFrame(columns=["unique_id_l", "unique_id_r"])
-    groups, pairs = group_matches(df, {})
+    groups = group_matches([], {})
     assert groups == []
-    assert pairs == []
 
 
 def test_group_matches_groupby_sorting():
-    df = pd.DataFrame(
-        {
-            "unique_id_l": ["A", "A"],
-            "unique_id_r": ["C", "B"],
-        }
-    )
-
+    pairs = [("A", "B"), ("A", "C")]
     order_map = {"A": 0, "B": 1, "C": 2}
 
-    groups, pairs = group_matches(df.copy(), order_map)
+    groups = group_matches(pairs, order_map)
 
     assert groups == [["A", "B", "C"]]
-    assert pairs == [("A", "B"), ("A", "C")]
 
 
 def test_duplicate_check_basic():
@@ -871,12 +825,10 @@ def test_remove_duplicates_raises():
         ),
         (
             {"ignore_nan_either": ["vsi", "dsi"]},
-            # [0, 1, 1, 1, 1, 3, 0, 3, 0, 3, 0, 3, 0, 3, 0, 0, 3, 0, 0, 3, 3],
             [0, 1, 1, 1, 1, 3, 0, 3, 0, 3, 0, 3, 0, 3, 0, 0, 3, 3, 3, 3, 3],
             [
                 np.nan,
-                # ["H", "T", "U"],
-                ["H", "T", "U", "R", "S"],
+                ["H", "R", "S", "T", "U"],
                 "J",
                 ["L", "N"],
                 ["F", "Q"],
@@ -892,25 +844,21 @@ def test_remove_duplicates_raises():
                 np.nan,
                 np.nan,
                 "E",
-                # np.nan,
                 "B",
-                # np.nan,
                 "B",
                 "B",
                 "B",
             ],
-        ),  # not solved yet
+        ),
         (
             {
                 "ignore_entries": {"station_id": ["AA", "BB"]},
                 "ignore_nan_either": ["vsi", "dsi"],
             },
-            # [0, 1, 1, 3, 1, 3, 0, 3, 0, 3, 0, 3, 1, 3, 3, 0, 3, 0, 0, 3, 3],
             [0, 1, 1, 1, 1, 3, 0, 3, 0, 3, 0, 3, 3, 3, 3, 0, 3, 3, 3, 3, 3],
             [
                 np.nan,
-                # ["H", "T", "U"],
-                ["H", "T", "U", "R", "S"],
+                ["H", "R", "S", "T", "U"],
                 "J",
                 ["L", "M", "N", "O"],
                 ["F", "Q"],
@@ -926,14 +874,12 @@ def test_remove_duplicates_raises():
                 "D",
                 np.nan,
                 "E",
-                # np.nan,
                 "B",
-                # np.nan,
                 "B",
                 "B",
                 "B",
             ],
-        ),  # not solved yet (see above)
+        ),
         (
             {"ignore_columns": ["station_id"]},
             [0, 1, 1, 1, 1, 3, 0, 3, 0, 3, 0, 3, 3, 3, 3, 0, 3, 0, 0, 0, 0],
