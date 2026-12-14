@@ -671,9 +671,9 @@ tox==4.67.17 \
     # via
     #   -r requirements_ci.in
     #   tox-gh
-tox-gh==1.9.4 \
-    --hash=sha256:5712ec2c8cf8063698285cfe174db82506913262af1c46dec5af17e8e651243f \
-    --hash=sha256:638ea56ee12f6d533cfa4447fd0a2453b6e4aa513139d8600c0d4fcbafc90e42
+tox-gh==1.9.5 \
+    --hash=sha256:c71292be2e9343c7066e070d6e0eda76a5422356baddf8f6be8618795ca163af \
+    --hash=sha256:eb3bfa699aecc4ca24ac9f6d2132cb665a81edb6df27a3a2a64b80e22dcd9cba
     # via -r requirements_ci.in
 truststore==0.10.4 \
     --hash=sha256:9d91bd436463ad5e4ee4aba766628dd6cd7010cf3e2461756b3303710eebc301 \
