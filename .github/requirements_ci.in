@@ -6,6 +6,6 @@ pip==26.3
 pydantic==2.14.4
 pylint==4.1.5
 tomli==2.5.0
-tox-gh==1.9.5
+tox-gh==1.9.6
 tox==4.68.0
 ty==0.0.115
