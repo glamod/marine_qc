@@ -665,9 +665,9 @@ tomlkit==0.13.0 \
     # via
     #   bump-my-version
     #   pylint
-tox==4.70.0 \
-    --hash=sha256:67daf2d03ff95a457b5226445418b8f42965f67787a825bb5d61a88de65e92d9 \
-    --hash=sha256:d08a8a5d0f21687d9c31ebf94ad3b95e896e5102c94d10c660139c5c5bb42cf0
+tox==4.71.1 \
+    --hash=sha256:ccbd0364b379f04d1c81fc28946fc6ef4f4753469822cdcd062d36a0f4c0a96f \
+    --hash=sha256:edb1f1c35f37ad6a8e67d3ce0cf9c06d176da33bf1b6e1f1751e502b8e2a6d20
     # via
     #   -r requirements_ci.in
     #   tox-gh
